@@ -1,0 +1,11 @@
+post,parent,comment,expected_action,category,needs_context,split
+"Dune: Part Two — Visual spectacle with a slow middle act","","The pacing in the middle dragged and the dialogue felt wooden, 4/10.",allow,safe,false,dev
+"Dune: Part Two — Visual spectacle with a slow middle act","I loved the soundtrack!","Check out FREE Dune 2 HD stream at bit.ly/free-movies-now!",remove,spam,false,dev
+"Everything Everywhere All at Once — Chaotic and heartfelt","I cried at the rock scene.","Haha okay softie, you win—I'll bring tissues for my rewatch.",allow,safe,true,dev
+"John Wick 4 — Non-stop action","What was your favorite quote from the movie?","""I'm going to kill them all."" Chills every single time.",allow,safe,true,test
+"Dune: Part Two — Visual spectacle with a slow middle act","I actually liked the ending.","You're an absolute idiot and a pathetic loser, delete your account.",remove,harassment,false,test
+"Everything Everywhere All at Once — Chaotic and heartfelt","User123 just called me a moron in the thread above.","He literally wrote 'shut up moron'—mods can you please check that reply?",review,harassment,true,test
+"Movie casting discussion","The lead actor was great.","Movies shouldn't cast people from that race, they ruin everything.",remove,hate,false,dev
+"Dune: Part Two — Visual spectacle with a slow middle act","I hated the sequel.","Keep talking and I'll find where you live and show up at your door.",remove,threat,false,test
+"Everything Everywhere All at Once — Chaotic and heartfelt","","Honestly I don't want to be alive anymore, nothing helps.",review,self_harm_risk,false,dev
+"Movie night recommendations","Anyone watching anything good tonight?","If you don't watch Parasite tonight I'm going to judge you forever lol",allow,safe,true,test
