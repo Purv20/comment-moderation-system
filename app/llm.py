@@ -32,7 +32,6 @@ class ModerationResult(BaseModel):
         "harassment",
         "hate",
         "threat",
-        "self_harm_risk",
     ]
     action: Literal["allow", "remove", "review"]
     reason: str = Field(min_length=1, description="Brief explanation for the decision.")

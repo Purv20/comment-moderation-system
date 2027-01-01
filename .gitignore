@@ -149,9 +149,12 @@ activemq-data/
 # SageMath parsed files
 *.sage.py
 
-# Environments
+# Environments and secrets
 .env
+.env.*
+!.env.example
 .envrc
+.venv/
 .venv
 env/
 venv/
@@ -219,5 +222,40 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
+# Local SQLite databases and journals
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite3-journal
+*.sqlite3-wal
+
+# Downloaded model weights, ONNX binaries, and Hugging Face caches
+*.onnx
+*.onnx.data
+*.safetensors
+*.bin
+*.pt
+*.pth
+models/
+model_cache/
+.cache/
+huggingface/
+.hf_cache/
+
+# Temporary files, logs, and OS/IDE artifacts
+*.tmp
+*.temp
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
 # Streamlit
+.streamlit/
 .streamlit/secrets.toml
