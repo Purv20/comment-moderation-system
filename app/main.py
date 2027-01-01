@@ -1,21 +1,20 @@
+import logging
 import time
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.classifier import ClassifierError, classify_comment, preload_classifier
+from app.config import CLASSIFIER_MODEL_ID, CLASSIFIER_THRESHOLDS, ENABLE_DEMO_RESET
 from app.llm import get_model_name, get_policy_version, moderate
 from app.models import Comment, Decision, Post, SessionLocal, User, init_db
 from app.rules import check_rules, normalize_text
 
-SUPPORT_MESSAGE = (
-    "It sounds like you may be going through a difficult time. "
-    "If you need someone to talk to, free and confidential support is available: "
-    "call or text 988 (US/Canada), text HOME to 741741, or visit findahelpline.com."
-)
+logger = logging.getLogger(__name__)
 
 
 def seed_demo_data(db: Session) -> None:
@@ -55,6 +54,10 @@ async def lifespan(_app: FastAPI):
     init_db()
     with SessionLocal() as db:
         seed_demo_data(db)
+    preload_start = time.perf_counter()
+    loaded = preload_classifier()
+    preload_ms = round((time.perf_counter() - preload_start) * 1000, 2)
+    logger.info("Startup classifier preload finished (loaded=%s) in %.2f ms", loaded, preload_ms)
     yield
 
 
@@ -107,8 +110,70 @@ class CommentOut(BaseModel):
     parent_id: Optional[int]
     body: str
     status: str
-    support_message: Optional[str] = None
     latest_reason: Optional[str] = None
+    moderation_stage: Optional[str] = None
+    moderation_source: Optional[str] = None
+    moderation_category: Optional[str] = None
+    moderation_action: Optional[str] = None
+    moderation_confidence: Optional[float] = None
+    moderation_model: Optional[str] = None
+    initial_classifier_category: Optional[str] = None
+    initial_classifier_confidence: Optional[float] = None
+
+
+class ResetDbIn(BaseModel):
+    confirm: bool = False
+
+
+class ResetDbOut(BaseModel):
+    status: str
+    users_seeded: int
+    posts_seeded: int
+
+
+STAGE_SOURCE_LABELS: dict[str, str] = {
+    "rules": "Deterministic Rules",
+    "classifier": "MiniLM Classifier",
+    "llm": "Gemini LLM",
+    "moderator": "Human Moderator",
+}
+
+
+def _build_comment_out(comment: Comment, author_username: str) -> CommentOut:
+    """Build CommentOut using actual Decision rows from the audit log."""
+    decisions = comment.decisions or []
+    latest = decisions[-1] if decisions else None
+    classifier_dec = next((d for d in decisions if d.stage == "classifier"), None)
+
+    moderation_stage = latest.stage if latest else None
+    moderation_source = STAGE_SOURCE_LABELS.get(moderation_stage, moderation_stage) if moderation_stage else None
+
+    return CommentOut(
+        id=comment.id,
+        post_id=comment.post_id,
+        author_id=comment.author_id,
+        author_username=author_username,
+        parent_id=comment.parent_id,
+        body=comment.body,
+        status=comment.status,
+        latest_reason=latest.reason if latest else None,
+        moderation_stage=moderation_stage,
+        moderation_source=moderation_source,
+        moderation_category=latest.category if latest else None,
+        moderation_action=latest.action if latest else None,
+        moderation_confidence=latest.confidence if latest else None,
+        moderation_model=latest.model if latest else None,
+        initial_classifier_category=(
+            classifier_dec.category
+            if classifier_dec and moderation_stage != "classifier"
+            else None
+        ),
+        initial_classifier_confidence=(
+            classifier_dec.confidence
+            if classifier_dec and moderation_stage != "classifier"
+            else None
+        ),
+    )
 
 
 class QueueItemOut(BaseModel):
@@ -123,7 +188,6 @@ class QueueItemOut(BaseModel):
     comment_body: str
     category: Optional[str]
     reason: str
-    is_self_harm_risk: bool
 
 
 class ModeratorDecisionIn(BaseModel):
@@ -158,8 +222,6 @@ def run_llm_moderation(comment_id: int, session_factory=None) -> None:
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
 
             action = result.action
-            if result.category == "self_harm_risk" and action == "allow":
-                action = "review"
 
             status_map = {
                 "allow": "published",
@@ -252,6 +314,7 @@ def create_comment(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
+    request_start = time.perf_counter()
     post = db.get(Post, payload.post_id)
     if post is None:
         raise HTTPException(status_code=404, detail="Post not found.")
@@ -293,16 +356,7 @@ def create_comment(
         )
         db.commit()
         db.refresh(comment)
-        return CommentOut(
-            id=comment.id,
-            post_id=comment.post_id,
-            author_id=comment.author_id,
-            author_username=author.username,
-            parent_id=comment.parent_id,
-            body=comment.body,
-            status=comment.status,
-            latest_reason=outcome.reason,
-        )
+        return _build_comment_out(comment, author.username)
 
     comment = Comment(
         post_id=payload.post_id,
@@ -323,21 +377,94 @@ def create_comment(
             reason=outcome.reason,
         )
     )
+
+    policy_version = get_policy_version()
+    route_to_gemini = False
+    start = time.perf_counter()
+
+    try:
+        clf_result = classify_comment(payload.body)
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+
+        prediction = str(clf_result["prediction"]).strip().lower()
+        confidence = float(clf_result["confidence"])
+        model_id = str(clf_result.get("model") or CLASSIFIER_MODEL_ID)
+
+        threshold = CLASSIFIER_THRESHOLDS.get(prediction)
+        if threshold is None:
+            raise ClassifierError(f"Unsupported classifier prediction: '{prediction}'")
+
+        if prediction == "safe" and confidence >= threshold:
+            clf_action = "allow"
+            comment.status = "published"
+            clf_reason = (
+                f"MiniLM predicted '{prediction}' with confidence {confidence:.4f} "
+                f"(>= threshold {threshold:.3f}); auto-allowed."
+            )
+        elif prediction in {"toxic", "spam"} and confidence >= threshold:
+            clf_action = "remove"
+            comment.status = "removed"
+            clf_reason = (
+                f"MiniLM predicted '{prediction}' with confidence {confidence:.4f} "
+                f"(>= threshold {threshold:.3f}); auto-removed."
+            )
+        else:
+            clf_action = "review"
+            comment.status = "pending"
+            route_to_gemini = True
+            clf_reason = (
+                f"MiniLM predicted '{prediction}' with confidence {confidence:.4f} "
+                f"(< threshold {threshold:.3f}); routed to Gemini."
+            )
+
+        db.add(
+            Decision(
+                comment_id=comment.id,
+                stage="classifier",
+                category=prediction,
+                action=clf_action,
+                reason=clf_reason,
+                model=model_id,
+                confidence=confidence,
+                policy_version=policy_version,
+                latency_ms=latency_ms,
+            )
+        )
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        logger.exception("MiniLM classifier failed for comment %s; routing to Gemini", comment.id)
+        comment.status = "pending"
+        route_to_gemini = True
+        clf_reason = f"Classifier failed; routed to Gemini: {exc}"
+        db.add(
+            Decision(
+                comment_id=comment.id,
+                stage="classifier",
+                category="classifier_error",
+                action="review",
+                reason=clf_reason,
+                model=CLASSIFIER_MODEL_ID,
+                policy_version=policy_version,
+                latency_ms=latency_ms,
+            )
+        )
+
     db.commit()
     db.refresh(comment)
 
-    background_tasks.add_task(run_llm_moderation, comment.id)
+    if route_to_gemini:
+        background_tasks.add_task(run_llm_moderation, comment.id)
 
-    return CommentOut(
-        id=comment.id,
-        post_id=comment.post_id,
-        author_id=comment.author_id,
-        author_username=author.username,
-        parent_id=comment.parent_id,
-        body=comment.body,
-        status=comment.status,
-        latest_reason=outcome.reason,
+    total_ms = round((time.perf_counter() - request_start) * 1000, 2)
+    logger.info(
+        "POST /comments completed for comment %s (status=%s, classifier_latency_ms=%.2f, total_ms=%.2f)",
+        comment.id,
+        comment.status,
+        latency_ms,
+        total_ms,
     )
+
+    return _build_comment_out(comment, author.username)
 
 
 @app.get("/posts/{post_id}/comments", response_model=list[CommentOut])
@@ -365,28 +492,7 @@ def list_post_comments(
         if c.status in {"removed", "blocked", "review"} and not is_author:
             continue
 
-        latest_decision = c.decisions[-1] if c.decisions else None
-        support_msg = None
-        if (
-            is_author
-            and latest_decision is not None
-            and latest_decision.category == "self_harm_risk"
-        ):
-            support_msg = SUPPORT_MESSAGE
-
-        visible.append(
-            CommentOut(
-                id=c.id,
-                post_id=c.post_id,
-                author_id=c.author_id,
-                author_username=c.author.username,
-                parent_id=c.parent_id,
-                body=c.body,
-                status=c.status,
-                support_message=support_msg,
-                latest_reason=latest_decision.reason if latest_decision else None,
-            )
-        )
+        visible.append(_build_comment_out(c, c.author.username))
     return visible
 
 
@@ -414,12 +520,9 @@ def list_moderation_queue(db: Session = Depends(get_db)):
                 comment_body=c.body,
                 category=category,
                 reason=reason,
-                is_self_harm_risk=(category == "self_harm_risk"),
             )
         )
 
-    # Put self_harm_risk at the top of the queue.
-    items.sort(key=lambda item: (not item.is_self_harm_risk, item.comment_id))
     return items
 
 
@@ -453,13 +556,41 @@ def submit_moderator_decision(
     db.commit()
     db.refresh(comment)
 
-    return CommentOut(
-        id=comment.id,
-        post_id=comment.post_id,
-        author_id=comment.author_id,
-        author_username=comment.author.username,
-        parent_id=comment.parent_id,
-        body=comment.body,
-        status=comment.status,
-        latest_reason=payload.reason,
+    return _build_comment_out(comment, comment.author.username)
+
+
+@app.post("/admin/reset-db", response_model=ResetDbOut)
+def reset_demo_database(payload: ResetDbIn, db: Session = Depends(get_db)):
+    """Demo-only endpoint to delete user-generated data and restore seed users/posts."""
+    if not ENABLE_DEMO_RESET:
+        raise HTTPException(
+            status_code=403,
+            detail="Demo database reset is disabled in this environment.",
+        )
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirmation required: pass {'confirm': true} to reset the demo database.",
+        )
+
+    # Delete in foreign-key-safe order: decisions -> comments -> posts -> users
+    db.execute(delete(Decision))
+    db.query(Comment).update({Comment.parent_id: None})
+    db.execute(delete(Comment))
+    db.execute(delete(Post))
+    db.execute(delete(User))
+    db.commit()
+
+    seed_demo_data(db)
+    users_count = len(db.scalars(select(User)).all())
+    posts_count = len(db.scalars(select(Post)).all())
+    logger.info(
+        "Demo database reset complete (users_seeded=%d, posts_seeded=%d)",
+        users_count,
+        posts_count,
+    )
+    return ResetDbOut(
+        status="reset",
+        users_seeded=users_count,
+        posts_seeded=posts_count,
     )

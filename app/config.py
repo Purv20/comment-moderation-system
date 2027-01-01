@@ -11,3 +11,18 @@ BLOCKLISTED_DOMAINS = {
     "free-movies-now.example",
     "crypto-signals.example",
 }
+
+# First-stage MiniLM ONNX classifier settings
+CLASSIFIER_MODEL_ID = os.getenv(
+    "CLASSIFIER_MODEL_ID", "navodPeiris/minilm-toxic-spam-classifier"
+)
+CLASSIFIER_ONNX_FILENAMES = ("model.onnx", "onnx/model.onnx")
+CLASSIFIER_MAX_LENGTH = 512
+CLASSIFIER_THRESHOLDS: dict[str, float] = {
+    "safe": 0.965,
+    "toxic": 0.93,
+    "spam": 0.80,
+}
+
+# Demo-only database reset toggle (set to "false" to disable in production)
+ENABLE_DEMO_RESET = os.getenv("ENABLE_DEMO_RESET", "true").strip().lower() == "true"

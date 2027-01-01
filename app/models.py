@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from app.config import DATABASE_URL
@@ -64,11 +64,12 @@ class Decision(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     comment_id: Mapped[int] = mapped_column(ForeignKey("comments.id"), nullable=False, index=True)
-    stage: Mapped[str] = mapped_column(String(32), nullable=False)  # rules, llm, moderator
+    stage: Mapped[str] = mapped_column(String(32), nullable=False)  # rules, classifier, llm, moderator
     category: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     model: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     policy_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     latency_ms: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -87,6 +88,12 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 def init_db(target_engine=engine) -> None:
     Base.metadata.create_all(bind=target_engine)
+    inspector = inspect(target_engine)
+    if "decisions" in inspector.get_table_names():
+        columns = {col["name"] for col in inspector.get_columns("decisions")}
+        if "confidence" not in columns:
+            with target_engine.begin() as conn:
+                conn.execute(text("ALTER TABLE decisions ADD COLUMN confidence FLOAT"))
 
 
 def get_db():
